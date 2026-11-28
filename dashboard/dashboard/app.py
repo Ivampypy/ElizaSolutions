@@ -1,43 +1,62 @@
-"""Cashback planner: analyst dashboard (Streamlit + custom CSS + Plotly).
+"""Cashback planning workspace. Run: streamlit run dashboard/dashboard/app.py.
 
-Run from the repo root:  streamlit run dashboard/app.py
-
-Data contract (data/dashboard/*):
-  offers.csv      user_id, month, category_id, category_name, rate_pct, segment,
-                  base_monthly_rub, expected_uplift_rub, cost_rub, expected_profit_rub, reason
-  users.csv       user_id, bank_segment, age, home_city, segment, income_rub_year
-  history.csv     user_id, month, category_id, category_name, spend_rub
-  validation.csv  method, simulated_profit_rub, budget_used_pct, roi, notes
-  qini.csv        share_targeted + one column per method
-  meta.json       budget_total_rub, base_rub
+All data reads and trained-model inference go through the validated API client.
+Observed outcomes and model-implied forecast contrasts remain distinct.
 """
 from __future__ import annotations
 
+import html
 import json
-from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-DATA_DIR = Path(__file__).resolve().parent.parent / "data" / "dashboard"
+from client import DashboardClient
+from theme import BASE_THEME_NAMES, THEME_NAMES, get_theme, contrast_ratio
+from i18n import translate, display_frame, month_label
+from settings import load_settings
+from theme_css import style_theme_widgets
+from history_view import history_summary, category_history
 
-from theme import THEME_NAMES, get_theme
+settings = load_settings()
+# Native row links preserve the current presentation choices across navigation.
+link_language = st.query_params.get("lang")
+if "language" not in st.session_state:
+    st.session_state["language"] = link_language if link_language in {"ru", "en"} else settings.default_language
+if not settings.show_language_switcher:
+    st.session_state["language"] = settings.default_language
+LANG = st.session_state["language"]
+if st.query_params.get("customer") is not None:
+    st.session_state["linked_customer_navigation"] = True
+if "theme" not in st.session_state:
+    linked_theme = st.query_params.get("theme")
+    st.session_state["theme"] = linked_theme if linked_theme in THEME_NAMES else settings.default_theme
+legacy_dark_theme = st.session_state.get("theme") == "T-Bank dark"
+if "color_mode" not in st.session_state:
+    linked_mode = st.query_params.get("color_mode")
+    st.session_state["color_mode"] = linked_mode if linked_mode in {"light", "dark"} else ("dark" if legacy_dark_theme and settings.default_theme != "T-Bank dark" else settings.color_mode)
+if legacy_dark_theme:
+    st.session_state["theme"] = "T-Bank"
 
-# The theme comes from the switcher in the header (session_state), so colors change live.
-theme_name = st.session_state.get("theme", THEME_NAMES[0])
-T = get_theme(theme_name)
-INK, PAPER, SURFACE, LINE, MUTED = T["ink"], T["bg"], T["surface"], T["line"], T["muted"]
-BLUE, ACCENT, YELLOW, CORAL, TINT = T["primary"], T["accent"], T["free"], T["danger"], T["tint"]
+def tr(value):
+    return translate(value, LANG)
+
+st.set_page_config(page_title=tr("Cashback planner · Eliza"), page_icon="◐", layout="wide")
+
+theme_name = st.session_state.get("theme", settings.default_theme) if settings.dev_mode else settings.default_theme
+if theme_name == "T-Bank dark":
+    theme_name = "T-Bank"
+color_mode = st.session_state["color_mode"] if settings.dev_mode else settings.color_mode
+T = get_theme(theme_name, color_mode=color_mode)
+INK, BG, SURFACE, LINE, MUTED = (T[k] for k in ["ink", "bg", "surface", "line", "muted"])
+PRIMARY, ACCENT, TINT = T["primary"], T["accent"], T["tint"]
+COLORS = T["groups"]
+
+PAPER, BLUE, YELLOW, CORAL = BG, PRIMARY, T["free"], T["danger"]
 MONTH_COLORS = dict(zip(["2025-10", "2025-11", "2025-12"], T["months"]))
-MONTH_LABEL = {"2025-10": "Oct 2025", "2025-11": "Nov 2025", "2025-12": "Dec 2025"}
-RATE_SCALE, GROUP_COLORS, HEAT = T["rates"], T["groups"], T["heat"]
-
-st.set_page_config(page_title="Cashback planner", page_icon="◐", layout="wide")
-
-
-# ----------------------------------------------------------------------------- styling
 SHADOW = "0 1px 2px rgba(16,24,40,.05), 0 14px 28px -18px rgba(16,24,40,.22)"
 CSS = f"""
 <style>
@@ -53,10 +72,17 @@ html, body, .stApp, .stApp p, .stApp label, .stApp li, .stApp h1, .stApp h2, .st
 .stApp {{ background: radial-gradient(900px 360px at 92% -8%, {TINT} 0%, transparent 70%), {PAPER}; }}
 header[data-testid="stHeader"] {{ background: transparent; }}
 #MainMenu, footer, [data-testid="stToolbar"], [data-testid="stDecoration"], .stAppDeployButton {{ display: none; }}
-.block-container {{ padding-top: 1.6rem; padding-bottom: 4rem; max-width: 1320px; }}
+.block-container, [data-testid="stMainBlockContainer"] {{
+  width: 100%; max-width: {settings.max_width_px}px !important;
+  padding: 2rem clamp(1rem, 3vw, {settings.horizontal_padding_rem}rem) 4rem !important;
+}}
+@media (max-width: 767px) {{
+  .block-container, [data-testid="stMainBlockContainer"] {{ padding: 1rem !important; }}
+  h1.page-title {{ font-size: 1.4rem !important; }}
+}}
 
-h1.page-title {{ font-size: 1.75rem; font-weight: 700; letter-spacing: -0.025em; margin: 0 0 .25rem 0; padding: 0; }}
-p.page-sub {{ font-size: .92rem; color: {MUTED}; margin: 0 0 1.2rem 0; max-width: 64ch; }}
+h1.page-title {{ font-size: 1.65rem; line-height: 1.22; font-weight: 700; letter-spacing: -0.025em; margin: 0 0 .4rem 0; padding: 0; }}
+p.page-sub {{ font-size: .94rem; line-height: 1.5; color: {MUTED}; margin: 0; max-width: 76ch; }}
 h2.section {{ font-size: 1.02rem; font-weight: 600; letter-spacing: -0.01em; margin: 1.6rem 0 .2rem 0; }}
 p.hint {{ font-size: .82rem; color: {MUTED}; margin: 0 0 .8rem 0; max-width: 70ch; }}
 .stTabs [data-testid="stColumn"] h2.section, .stTabs [data-testid="column"] h2.section {{ margin-top: 0; }}
@@ -97,13 +123,10 @@ p.hint {{ font-size: .82rem; color: {MUTED}; margin: 0 0 .8rem 0; max-width: 70c
 .stTabs [data-baseweb="tab-list"] {{ gap: .3rem; border-bottom: none; margin-bottom: .6rem; }}
 .stTabs [data-baseweb="tab"] {{ height: 38px; padding: 0 1rem; border-radius: 10px; font-weight: 500; background: transparent; }}
 .stTabs [data-baseweb="tab"] p {{ color: {MUTED}; }}
-.stTabs [aria-selected="true"] {{ background: {TINT}; }}
+.stTabs [aria-selected="true"] {{ background: transparent; }}
 .stTabs [aria-selected="true"] p {{ color: {INK}; font-weight: 600; }}
-.stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"] {{ display: none; }}
+.stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"], .stTabs [role="tablist"]::after {{ display: none; }}
 
-/* every column inside a tab becomes a card; tables get the same frame */
-.stTabs [data-testid="stColumn"], .stTabs [data-testid="column"] {{
-  background: {SURFACE}; border: 1px solid {LINE}; border-radius: 14px; padding: 1.1rem 1.25rem 1rem; box-shadow: {SHADOW}; }}
 [data-testid="stDataFrame"] {{ border: 1px solid {LINE}; border-radius: 12px; overflow: hidden; box-shadow: {SHADOW}; }}
 
 .reason {{ border-left: 3px solid {BLUE}; padding: .15rem 0 .15rem .8rem; margin: .5rem 0; font-size: .9rem; }}
@@ -114,310 +137,724 @@ p.hint {{ font-size: .82rem; color: {MUTED}; margin: 0 0 .8rem 0; max-width: 70c
 st.markdown(CSS, unsafe_allow_html=True)
 
 
-# ----------------------------------------------------------------------------- helpers
-def rub(x: float) -> str:
-    a = abs(x)
-    if a >= 1e6:
-        return f"{x / 1e6:,.2f} M ₽"
-    if a >= 1e3:
-        return f"{x / 1e3:,.0f} K ₽"
-    return f"{x:,.0f} ₽"
+
+st.markdown(f"""
+<style>
+h3 {{ font-size: 1.08rem !important; font-weight: 600 !important; }}
+[data-testid="stMetric"] {{ background: {SURFACE}; border: 1px solid {LINE}; border-radius: 14px; padding: 1rem 1.1rem; box-shadow: {SHADOW}; }}
+[data-testid="stMetricLabel"] p {{ color: {MUTED}; font-size: .88rem; }}
+[data-testid="stMetricValue"] {{ color: {INK}; font-size: 1.55rem; font-weight: 700; }}
+[data-testid="stMetricValue"] div {{ color: {INK}; }}
+[data-testid="stVerticalBlockBorderWrapper"] > div {{ background: {SURFACE}; border-color: {LINE}; border-radius: 14px; box-shadow: {SHADOW}; }}
+.stTabs [data-baseweb="tab"] p {{ font-size: .9rem; }}
+.status-pill {{ display: inline-block; background: {TINT}; color: {INK}; border: 1px solid {LINE}; padding: .3rem .7rem; border-radius: 999px; font-size: .85rem; margin: .3rem 0 .6rem; }}
+.recommendation {{ background: {SURFACE}; border: 1px solid {LINE}; border-left: 3px solid {BLUE}; border-radius: 12px; padding: 1rem 1.2rem; box-shadow: {SHADOW}; }}
+.recommendation .rate {{ color: {INK}; font-size: 1.7rem; font-weight: 700; }}
+.recommendation .name {{ color: {INK}; font-weight: 600; font-size: 1rem; margin: .2rem 0 .6rem; }}
+.recommendation .reason {{ color: {MUTED}; font-size: .9rem; line-height: 1.5; }}
+[data-testid="stAlert"] {{ background: {SURFACE}; border: 1px solid {LINE}; border-radius: 12px; }}
+[data-testid="stAlert"] p {{ color: {INK}; }}
+[data-baseweb="slider"] [role="slider"] {{ background: {BLUE}; }}
+</style>
+""", unsafe_allow_html=True)
 
 
-def show(fig: go.Figure) -> None:
-    """Render a Plotly figure; works on old and new Streamlit versions."""
-    cfg = {"displayModeBar": False}
-    try:
-        st.plotly_chart(fig, width="stretch", config=cfg)
-    except TypeError:
-        st.plotly_chart(fig, use_container_width=True, config=cfg)
+
+def escape(value: Any) -> str:
+    return html.escape(str(tr(value)))
 
 
-def style(fig: go.Figure, height: int = 360, legend: bool = True) -> go.Figure:
+def number(value: float, decimals: int = 0) -> str:
+    rendered = f"{value:,.{decimals}f}"
+    return rendered.replace(",", " ").replace(".", ",") if LANG == "ru" else rendered
+
+
+def rub(value: float | None) -> str:
+    if value is None or pd.isna(value):
+        return tr("Unavailable")
+    if abs(value) >= 1_000_000:
+        return f"{number(value / 1_000_000, 2)} {'млн' if LANG == 'ru' else 'M'} ₽"
+    if abs(value) >= 10_000:
+        return f"{number(value / 1_000, 1)} {'тыс.' if LANG == 'ru' else 'K'} ₽"
+    return f"{number(value)} ₽"
+
+
+def chart(fig: go.Figure, height: int = 350, *, key: str | None = None, legend_top: bool = False) -> None:
+    for trace in fig.data:
+        if trace.name:
+            trace.name = tr(trace.name)
+        for attribute in ["labels", "y"]:
+            values = getattr(trace, attribute, None)
+            if values is not None and len(values) and all(isinstance(value, str) for value in values):
+                setattr(trace, attribute, [tr(value) for value in values])
+        if getattr(trace, "x", None) is not None:
+            values = list(trace.x)
+            if values and all(isinstance(value, str) and len(value) == 7 and value[4] == "-" for value in values):
+                fig.update_xaxes(tickmode="array", tickvals=values, ticktext=[month_label(value, LANG) for value in values])
+    for axis in [fig.layout.xaxis, fig.layout.yaxis]:
+        if axis.title.text:
+            axis.title.text = tr(axis.title.text)
     fig.update_layout(
-        height=height, margin=dict(l=0, r=0, t=10, b=0), paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)", font=dict(family="Inter, sans-serif", color=INK, size=12),
-        hoverlabel=dict(bgcolor=SURFACE, bordercolor=LINE, font=dict(family="Inter, sans-serif", color=INK, size=12)),
-        showlegend=legend, legend=dict(orientation="h", y=-0.2, title_text=""),
-        xaxis=dict(gridcolor=LINE, zeroline=False, title_text="", linecolor=LINE),
-        yaxis=dict(gridcolor=LINE, zeroline=False, title_text="", linecolor=LINE),
+        height=height, margin=dict(l=0, r=0, t=48 if legend_top else 20, b=0),
+        template="plotly_dark" if T["is_dark"] else "plotly_white",
+        paper_bgcolor=SURFACE, plot_bgcolor=SURFACE,
+        font=dict(family="Inter, sans-serif", size=14, color=INK),
+        legend=dict(orientation="h", y=1.18 if legend_top else -.2, x=0, title_text="", font=dict(color=INK), title_font=dict(color=INK)),
+        xaxis=dict(gridcolor=LINE, zeroline=False, title_text="", tickfont=dict(color=INK), title_font=dict(color=INK), color=INK),
+        yaxis=dict(gridcolor=LINE, zeroline=False, tickfont=dict(color=INK), title_font=dict(color=INK), color=INK),
+        hoverlabel=dict(bgcolor=SURFACE, bordercolor=LINE, font_size=14, font=dict(color=INK)),
     )
-    try:  # rounded bars need a recent Plotly; older versions just skip this
-        fig.update_traces(marker_cornerradius=6, selector=dict(type="bar"))
-    except Exception:
-        pass
-    # smooth, slightly thicker lines
-    fig.for_each_trace(lambda t: t.update(line_shape="spline", line_width=2.5)
-                       if t.type == "scatter" and t.mode and "lines" in t.mode else None)
-    return fig
+    st.plotly_chart(fig, width="stretch", theme=None, key=key, config={"displayModeBar": False})
 
 
-def section(title: str, hint: str = "") -> None:
-    st.markdown(f'<h2 class="section">{title}</h2>', unsafe_allow_html=True)
-    if hint:
-        st.markdown(f'<p class="hint">{hint}</p>', unsafe_allow_html=True)
 
-
-def summarize(df: pd.DataFrame, by: str) -> pd.DataFrame:
-    g = df.groupby(by).agg(
-        clients=("user_id", "nunique"), offers=("user_id", "size"), avg_rate=("rate_pct", "mean"),
-        cost=("cost_rub", "sum"), profit=("expected_profit_rub", "sum"),
-        uplift=("expected_uplift_rub", "sum"),
-    ).reset_index()
-    g["roi"] = g["profit"] / g["cost"].where(g["cost"] > 0)
-    return g
-
-
-@st.cache_data(show_spinner=False)
-def load_data() -> dict:
-    if not (DATA_DIR / "offers.csv").exists():
-        from make_dummy_data import generate
-        generate()
-    d = {name: pd.read_csv(DATA_DIR / f"{name}.csv") for name in ["offers", "users", "history", "validation", "qini"]}
-    d["meta"] = json.loads((DATA_DIR / "meta.json").read_text())
-    extra = d["users"][["user_id", "bank_segment", "age", "home_city", "income_rub_year"]]
-    d["offers"] = d["offers"].merge(extra, on="user_id", how="left")
-    d["offers"]["age_band"] = pd.cut(d["offers"]["age"], [17, 24, 34, 44, 54, 64, 120],
-                                      labels=["18-24", "25-34", "35-44", "45-54", "55-64", "65+"]).astype(str)
-    return d
-
-
-def budget_strip(cost_by_month: dict, budget: float, filtered: bool) -> None:
-    used = sum(cost_by_month.values())
-    pct = used / budget * 100
-    segs = "".join(
-        f'<div class="seg" style="width:{v / budget * 100:.3f}%;background:{MONTH_COLORS[m]}" '
-        f'title="{MONTH_LABEL[m]}: {rub(v)}"></div>' for m, v in cost_by_month.items() if v > 0)
-    if used <= budget:
-        tail = f'<div class="free" style="width:{(budget - used) / budget * 100:.3f}%"></div>'
-        status = f"{rub(budget - used)} of the budget is still free"
+def render_customer_history(rows: list[dict], customer_id: int) -> None:
+    monthly, categories = history_summary(rows)
+    if monthly.empty:
+        st.info(tr("No purchasing history is available for this customer."))
+        return
+    if monthly["spend_rub"].sum() <= 0:
+        st.info(tr("There are no purchases in the supplied history."))
+        return
+    st.caption(tr("Only supplied historical months are shown; no future outcomes are added."))
+    view = st.radio(tr("History view"), ["total", "categories"],
+                    format_func=lambda value: tr("Total spending") if value == "total" else tr("By category"),
+                    horizontal=True, key=f"history_view_{customer_id}")
+    if view == "total":
+        left, right = st.columns([1.4, 1])
+        with left:
+            st.markdown(f"**{tr('Total monthly spending')}**")
+            red, green, blue = (int(PRIMARY[index:index + 2], 16) for index in (1, 3, 5))
+            figure = go.Figure(go.Scatter(x=monthly["month"], y=monthly["spend_rub"],
+                                         mode="lines+markers", line=dict(color=PRIMARY, width=3),
+                                         fill="tozeroy", fillcolor=f"rgba({red},{green},{blue},.14)",
+                                         name=tr("Total spending")))
+            figure.update_layout(showlegend=False)
+            figure.update_yaxes(title_text=tr("Spending, ₽"))
+            chart(figure, 280, key=f"history_total_{customer_id}")
+        with right:
+            st.markdown(f"**{tr('Top categories')}**")
+            top = categories.loc[categories["spend_rub"].gt(0)].head(5).iloc[::-1]
+            names = [tr(value) for value in top["category_name"]]
+            short_names = [value if len(value) <= 21 else value[:19] + "…" for value in names]
+            figure = go.Figure(go.Bar(x=top["spend_rub"], y=short_names, orientation="h",
+                                     marker_color=PRIMARY, customdata=names,
+                                     hovertemplate="<b>%{customdata}</b><br>%{x:,.0f} ₽<extra></extra>"))
+            figure.update_layout(showlegend=False)
+            figure.update_yaxes(automargin=True)
+            figure.update_xaxes(title_text=tr("Spending, ₽"))
+            chart(figure, 280, key=f"history_top_categories_{customer_id}")
     else:
-        tail = ""
-        status = f"Over the limit by {rub(used - budget)}"
-    legend = "".join(
-        f'<span><span class="sw" style="background:{MONTH_COLORS[m]}"></span>{MONTH_LABEL[m]} {rub(v)}</span>'
-        for m, v in cost_by_month.items())
-    legend += f'<span><span class="sw" style="background:{YELLOW}"></span>Free budget</span>'
-    scope = "Selected offers use" if filtered else "The plan uses"
-    st.markdown(
-        f'<div class="budget"><div class="budget-head">'
-        f'<div class="big">{scope} {pct:.1f}% of the quarter budget</div>'
-        f'<div class="note">{status}. Limit: {rub(budget)}, which is 0.4% of 2024 turnover × 3 months.</div></div>'
-        f'<div class="track">{segs}{tail}</div><div class="legend">{legend}</div></div>',
-        unsafe_allow_html=True)
+        category_ids = [int(value) for value in categories["category_id"]]
+        names = dict(zip(categories["category_id"], categories["category_name"]))
+        selected = st.multiselect(tr("Compare up to three categories"), category_ids,
+                                 default=category_ids[:3], max_selections=3,
+                                 format_func=lambda category_id: tr(names[category_id]),
+                                 key=f"history_categories_{customer_id}")
+        series = category_history(rows, selected)
+        if series.empty:
+            st.info(tr("Select up to three categories to compare their history."))
+            return
+        if series["spend_rub"].sum() <= 0:
+            st.info(tr("There are no purchases in the selected categories."))
+            return
+        figure = go.Figure()
+        comparison_colors = list(dict.fromkeys(color for color in COLORS if contrast_ratio(color, SURFACE) >= 3))
+        for index, category_id in enumerate(selected[:3]):
+            category = series.loc[series["category_id"].eq(category_id)]
+            if category.empty:
+                continue
+            figure.add_trace(go.Scatter(x=category["month"], y=category["spend_rub"], mode="lines+markers",
+                                        name=tr(names[category_id]), line=dict(color=comparison_colors[index], width=2.5)))
+        figure.update_yaxes(title_text=tr("Spending, ₽"))
+        chart(figure, 300, key=f"history_comparison_{customer_id}", legend_top=True)
+
+def slider_colors(key: str, fraction: float) -> None:
+    """Replace Streamlit's process-theme gradient, keeping the actual progress."""
+    progress = min(100.0, max(0.0, fraction * 100))
+    st.markdown(f"""<style>
+    .st-key-{key} [data-testid="stSlider"] [role="group"] > [data-rac][data-orientation="horizontal"] > div:first-child {{
+        background-image: linear-gradient(to right, {T['interactive']} 0%, {T['interactive']} {progress:.3f}%, {LINE} {progress:.3f}%, {LINE} 100%) !important;
+    }}
+    </style>""", unsafe_allow_html=True)
 
 
-def kpi_strip(df: pd.DataFrame) -> None:
-    cost, profit = df["cost_rub"].sum(), df["expected_profit_rub"].sum()
-    items = [
-        (f"{len(df):,}", "Offers in selection"),
-        (f"{df['user_id'].nunique():,}", "Clients with an offer"),
-        (rub(profit), "Expected profit"),
-        (rub(cost), "Reward cost"),
-        (f"{profit / cost:.2f}" if cost else "n/a", "Profit per ruble of reward"),
-    ]
-    html = "".join(f'<div class="kpi"><div class="v">{v}</div><div class="l">{l}</div></div>' for v, l in items)
-    st.markdown(f'<div class="kpis">{html}</div>', unsafe_allow_html=True)
+def metric_row(items: list[tuple[str, Any]]) -> None:
+    for col, (label, value) in zip(st.columns(len(items)), items):
+        col.metric(tr(label), tr(value))
 
 
-# ----------------------------------------------------------------------------- data + filters
-data = load_data()
-offers_all: pd.DataFrame = data["offers"]
-budget_total: float = data["meta"]["budget_total_rub"]
+def csv_bytes(frame: pd.DataFrame, source: str) -> bytes:
+    return frame.assign(estimate_source=source).to_csv(index=False).encode("utf-8-sig")
 
-head_l, head_r = st.columns([5, 1.3])
+
+def readable_table(frame: pd.DataFrame, columns: dict[str, str]) -> pd.DataFrame:
+    table = frame[[key for key in columns if key in frame.columns and not (key == "profit_proxy_rub" and frame[key].isna().all())]].copy()
+    for key in table.columns:
+        if key.endswith("_rub") and pd.api.types.is_numeric_dtype(table[key]):
+            table[key] = table[key].round(2)
+    return display_frame(table.rename(columns=columns), LANG)
+
+
+def show_table(frame: pd.DataFrame, **kwargs):
+    frame = display_frame(frame, LANG)
+    if settings.dev_mode and settings.show_interactive_tables:
+        return st.dataframe(frame, **kwargs)
+    if frame.empty:
+        return None
+    formatters = {column: (lambda value: number(value, 2)) for column in frame if "₽" in str(column) and pd.api.types.is_numeric_dtype(frame[column])}
+    markup = frame.to_html(index=False, escape=True, border=0, na_rep="—", formatters=formatters)
+    st.markdown(f'<div class="native-table">{markup}</div>', unsafe_allow_html=True)
+    return None
+
+
+def choose_customer(customer_id: int) -> None:
+    # Widget callbacks run before the next script render, so this safely updates
+    # the existing native selector without navigation or lost scenario state.
+    st.session_state["customer_selected_id"] = customer_id
+    st.session_state["linked_customer_navigation"] = True
+    st.session_state.pop("customer_prediction", None)
+
+
+def show_customer_table(table: pd.DataFrame, selected_customer: int, data_split: str | None = None) -> None:
+    page_size = 25
+    pages = max(1, (len(table) + page_size - 1) // page_size)
+    if st.session_state.get("customer_page", 1) > pages:
+        st.session_state["customer_page"] = 1
+    if pages > 1:
+        page = st.number_input(tr("Customer page"), min_value=1, max_value=pages, value=1, step=1, key="customer_page")
+        st.caption(tr("Customers per page") + f": {page_size} · {page}/{pages}")
+    else:
+        page = 1
+    visible = table.iloc[(page - 1) * page_size:page * page_size]
+    widths = [.85, 1.35, 1.05, 1.25, .8, 1.4, 1.6]
+    headers = ["Action", "Customer", "Group", "City", "Approx. age", "Organic spend / month, ₽", "Training membership"]
+    if data_split == "test":
+        headers[-1] = "Dataset"
+    active_style = f".st-key-customer_row_{selected_customer} {{ background: {TINT} !important; }}"
+    st.markdown(f"""<style>
+    .st-key-customer_grid {{ gap: 0 !important; padding: 0 !important; }}
+    .st-key-customer_grid [data-testid="stVerticalBlock"] {{ gap: 0 !important; }}
+    .st-key-customer_grid_heading {{
+        min-height: 48px; padding: .45rem .6rem !important; justify-content: center !important;
+        background: {SURFACE}; border-bottom: 1px solid {LINE}; box-sizing: border-box;
+    }}
+    .st-key-customer_grid_heading [data-testid="stMarkdownContainer"] {{ margin: 0 !important; }}
+    .st-key-customer_grid [class*="st-key-customer_row_"] {{
+        min-height: 48px; max-height: 64px; padding: .25rem .6rem !important;
+        justify-content: center !important;
+        border-bottom: 1px solid {LINE}; overflow: hidden; box-sizing: border-box;
+    }}
+    .st-key-customer_grid [data-testid="stHorizontalBlock"] {{ align-items: center; }}
+    .st-key-customer_grid [class*="st-key-customer_row_"] [data-testid="stMarkdownContainer"] {{ margin: 0 !important; }}
+    .st-key-customer_grid .customer-cell {{
+        color: {INK} !important; font-family: Inter, sans-serif; font-size: .88rem;
+        line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        margin: 0; padding: 0;
+    }}
+    .st-key-customer_grid .customer-cell strong {{ color: {INK} !important; font-weight: 600; }}
+    .st-key-customer_grid .customer-cell .customer-name {{
+        color: {MUTED} !important; display: block; font-size: .78rem; margin-top: .12rem;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }}
+    .st-key-customer_grid .customer-heading {{
+        color: {MUTED} !important; font-size: .8rem; font-weight: 600; line-height: 1.2;
+        overflow-wrap: normal; word-break: normal;
+        padding: 0; margin: 0;
+    }}
+    .st-key-customer_grid [data-testid="stButton"] button {{
+        height: 32px !important; min-height: 32px !important; padding: .15rem .4rem !important;
+    }}
+    .st-key-customer_grid [data-testid="stButton"] button p {{ font-size: .82rem !important; }}
+    {active_style}
+    </style>""", unsafe_allow_html=True)
+
+    def cell(column, value, secondary=None):
+        label = escape(value)
+        detail = f'<span class="customer-name">{escape(secondary)}</span>' if secondary is not None else ""
+        primary = f"<strong>{label}</strong>" if secondary is not None else label
+        title = escape(f"{value} · {secondary}" if secondary is not None else value)
+        column.markdown(f'<div class="customer-cell" title="{title}">{primary}{detail}</div>', unsafe_allow_html=True)
+
+    with st.container(height=420, border=True, key="customer_grid"):
+        with st.container(key="customer_grid_heading"):
+            for column, heading in zip(st.columns(widths, gap="small"), headers):
+                column.markdown(f'<div class="customer-heading">{escape(tr(heading))}</div>', unsafe_allow_html=True)
+        for row in visible.to_dict(orient="records"):
+            customer_id = int(row["user_id"])
+            with st.container(key=f"customer_row_{customer_id}"):
+                columns = st.columns(widths, gap="small", vertical_alignment="center")
+                columns[0].button(tr("Selected") if customer_id == selected_customer else tr("Select"),
+                                  key=f"customer_choose_{customer_id}",
+                                  type="primary" if customer_id == selected_customer else "secondary",
+                                  on_click=choose_customer, args=(customer_id,), width="stretch")
+                cell(columns[1], customer_id, tr(row.get("name", "")))
+                cell(columns[2], tr(row.get("segment_name") or row.get("bank_segment", "")))
+                cell(columns[3], row.get("home_city") or tr("City unavailable"))
+                cell(columns[4], row.get("age") if row.get("age") is not None else "—")
+                cell(columns[5], rub(row.get("organic_mean_total_spend_rub")))
+                membership = tr({"trained": "Trained", "verified_unseen": "Unseen", "unknown": "Not verified"}.get(row.get("membership_status"), "Not verified"))
+                cell(columns[6], tr("Test") if data_split == "test" else membership)
+
+
+st.markdown(f"""
+<style>
+.native-table {{ overflow: auto; max-height: 420px; background: {SURFACE}; border: 1px solid {LINE}; border-radius: 12px; margin-bottom: .75rem; box-shadow: {SHADOW}; }}
+.native-table table {{ width: 100%; border-collapse: collapse; font-size: .88rem; color: {INK}; }}
+.native-table th {{ position: sticky; top: 0; background: {SURFACE}; color: {MUTED}; text-align: left; font-weight: 600; white-space: nowrap; }}
+.native-table th, .native-table td {{ padding: .65rem .75rem; border-bottom: 1px solid {LINE}; }}
+.native-table tbody tr:hover {{ background: {TINT}; }}
+.native-table a {{ color: {INK}; background: {TINT}; border-radius: 6px; padding: .25rem .5rem; text-decoration: none; white-space: nowrap; }}
+</style>
+""", unsafe_allow_html=True)
+
+
+# Apply brand and light/dark widget colors after all legacy/custom style rules.
+st.markdown(style_theme_widgets(T), unsafe_allow_html=True)
+
+@st.cache_resource
+def get_client() -> DashboardClient:
+    return DashboardClient()
+
+
+if settings.dev_mode:
+    head_l, head_theme, head_mode, head_language = st.columns([6.4, 1.65, 1.45, 1.2], gap="medium", vertical_alignment="bottom")
+else:
+    head_l, head_language = st.columns([10, 1.2], gap="medium", vertical_alignment="bottom")
 with head_l:
-    st.markdown('<h1 class="page-title">Cashback plan for Oct to Dec 2025</h1>'
-                '<p class="page-sub">Which categories and rates the algorithm chose for each client group, '
-                'what it expects to earn, and how much of the budget it spends.</p>', unsafe_allow_html=True)
-with head_r:
-    st.selectbox("Theme", THEME_NAMES, key="theme")
+    title = settings.title_ru if LANG == "ru" else settings.title_en
+    subtitle = settings.subtitle_ru if LANG == "ru" else settings.subtitle_en
+    st.markdown(f'<h1 class="page-title">{escape(title)}</h1><p class="page-sub">{escape(subtitle)}</p>', unsafe_allow_html=True)
+if settings.dev_mode:
+    with head_theme:
+        st.selectbox(tr("Theme"), BASE_THEME_NAMES, key="theme", format_func=tr)
+    with head_mode:
+        st.selectbox(tr("Appearance"), ["light", "dark"], key="color_mode", format_func=lambda value: tr("Light") if value == "light" else tr("Dark"))
+with head_language:
+    if settings.show_language_switcher:
+        st.selectbox(tr("Language"), ["ru", "en"], key="language", format_func=lambda value: "RU" if value == "ru" else "EN")
+st.write("")
 
+budget_pct = settings.scenario_budget_pct
+if settings.show_scenario_controls:
+    if "scenario_budget" not in st.session_state:
+        try:
+            st.session_state["scenario_budget"] = min(100, max(0, int(float(st.query_params.get("budget", budget_pct)))))
+        except (ValueError, TypeError):
+            st.session_state["scenario_budget"] = int(budget_pct)
+    budget_control, refresh_control = st.columns([4, 1])
+    with budget_control.popover(tr("Scenario budget"), width="stretch"):
+        budget_pct = st.slider(tr("Share of nominal budget"), 0, 100, step=5, format="%d%%", key="scenario_budget")
+        slider_colors("scenario_budget", budget_pct / 100)
+    if refresh_control.button(tr("Refresh data"), key="refresh_data", width="stretch"):
+        st.cache_resource.clear()
+        st.session_state.pop("customer_prediction", None)
+        st.rerun()
 
-def chip_filter(col, label: str, key: str, options: list, fmt=str) -> list:
-    """A pill button that opens a multiselect. The pill shows how many options are switched on."""
-    now = st.session_state.get(key, options)
-    caption = f"{label}: all" if len(now) == len(options) else f"{label}: {len(now)} of {len(options)}"
-    try:
-        pop = col.popover(caption, width="stretch")
-    except TypeError:
-        pop = col.popover(caption, use_container_width=True)
-    with pop:
-        return st.multiselect(label, options, default=options, key=key, format_func=fmt)
-
-
-f_month, f_seg, f_tier, f_cat, f_rate = st.columns(5)
-months = chip_filter(f_month, "Month", "f_month", list(MONTH_LABEL), MONTH_LABEL.get)
-segments = chip_filter(f_seg, "Segment", "f_seg", sorted(offers_all["segment"].unique()))
-tiers = chip_filter(f_tier, "Bank tier", "f_tier", ["mass", "affluent", "premium"])
-cats = chip_filter(f_cat, "Category", "f_cat", sorted(offers_all["category_name"].unique()))
-rates = chip_filter(f_rate, "Rate", "f_rate", sorted(offers_all["rate_pct"].unique()), lambda r: f"{r}%")
-
-df = offers_all[
-    offers_all["month"].isin(months) & offers_all["segment"].isin(segments) & offers_all["bank_segment"].isin(tiers)
-    & offers_all["category_name"].isin(cats) & offers_all["rate_pct"].isin(rates)
-]
-is_filtered = len(df) != len(offers_all)
-
-if df.empty:
-    st.info("No offers match these filters. Select more months, segments, categories or rates in the filters above.")
+try:
+    client = get_client()
+    data = client.dashboard(budget_pct=budget_pct)
+except Exception as exc:
+    st.error(tr(f"The planning data could not be loaded. {exc}"))
+    if st.button(tr("Try again"), key="retry_dashboard"):
+        st.cache_resource.clear()
+        st.rerun()
     st.stop()
 
-cost_by_month = {m: float(df.loc[df["month"] == m, "cost_rub"].sum()) for m in MONTH_LABEL}
-budget_strip(cost_by_month, budget_total, is_filtered)
+meta, summary = data["meta"], data["summary"]
+observed = data["observed"]
+model = data["model"]
+if meta.get("mode") != "live" or model.get("status") != "connected":
+    st.error(tr("A trained model and source data are required. No generated fallback is enabled."))
+    st.stop()
+mode_label = tr("Trained model · source data")
+model_badge = f' · {escape(model["model_version"])}' if settings.show_technical_details else ""
+st.markdown(f'<div class="status-pill">{escape(mode_label)}{model_badge} · {tr("October–December 2025")}</div>', unsafe_allow_html=True)
 
-tab_over, tab_seg, tab_cat, tab_client, tab_model = st.tabs(
-    ["Overview", "Client groups", "Categories and rates", "Client view", "Model check"])
+used, limit = summary["nominal_cost_rub"], summary["budget_limit_rub"]
+pct = used / limit * 100 if limit else 0
+monthly_costs = {m: sum(row["nominal_cost_rub"] for row in data["offers"] if row["month"] == m) for m in MONTH_COLORS}
+segments_html = "".join(f'<div class="seg" style="width:{cost / limit * 100 if limit else 0:.3f}%;background:{MONTH_COLORS[m]}"></div>' for m, cost in monthly_costs.items())
+free_html = f'<div class="free" style="width:{100 - min(100, max(0, pct)):.3f}%"></div>'
+legend_html = "".join(f'<span><span class="sw" style="background:{MONTH_COLORS[m]}"></span>{month_label(m, LANG)} {rub(cost)}</span>' for m, cost in monthly_costs.items())
+legend_html += f'<span><span class="sw" style="background:{YELLOW}"></span>{tr("Free budget")}</span>'
+st.markdown(
+    f'<div class="budget"><div class="budget-head"><div class="big">{tr(f"The scenario uses {pct:.1f}% of the quarter budget")}</div>'
+    f'<div class="note">{tr(f'{rub(summary["remaining_budget_rub"])} free. Scenario limit: {rub(limit)}.')}</div></div>'
+    f'<div class="track">{segments_html}{free_html}</div><div class="legend">{legend_html}</div></div>', unsafe_allow_html=True)
+st.caption(tr(f'Official cap {rub(summary["budget_cap_rub"])} = 0.25% × 3 × monthly eligible organic spend. Forecast cashback payout is a separate quantity.'))
 
-# ----------------------------------------------------------------------------- overview
-with tab_over:
-    kpi_strip(df)
-    left, right = st.columns(2)
-    with left:
-        section("Reward cost by month", "Stacked by client segment. Shows where the budget goes over time.")
-        g = df.groupby(["month", "segment"], as_index=False)["cost_rub"].sum()
-        g["month"] = g["month"].map(MONTH_LABEL)
-        fig = px.bar(g, x="month", y="cost_rub", color="segment", color_discrete_sequence=GROUP_COLORS,
-                     labels={"cost_rub": "Cost, ₽"})
-        show(style(fig))
-    with right:
-        section("Profit and cost by category", "Categories where the blue bar towers over the grey one earn the most per ruble paid out.")
-        c = df.groupby("category_name", as_index=False).agg(profit=("expected_profit_rub", "sum"), cost=("cost_rub", "sum"))
-        c = c.sort_values("profit", ascending=False)
-        fig = go.Figure([
-            go.Bar(name="Expected profit", x=c["category_name"], y=c["profit"], marker_color=BLUE),
-            go.Bar(name="Reward cost", x=c["category_name"], y=c["cost"], marker_color=MUTED),
-        ])
-        fig.update_layout(barmode="group")
-        show(style(fig))
+tab_labels = [tr("Overview"), tr("Customer scoring"), tr("Segment planner"), tr("Categories")]
+if settings.show_model_tab:
+    tab_labels.append(tr("Data & model"))
+tabs = st.tabs(tab_labels, default=tr("Customer scoring") if st.session_state.get("linked_customer_navigation") else tr("Overview"))
+overview, scoring, planner, categories_tab = tabs[:4]
+model_tab = tabs[4] if settings.show_model_tab else None
 
-# ----------------------------------------------------------------------------- client groups
-with tab_seg:
-    group_label = st.radio("Group clients by", ["Behaviour segment", "Bank tier", "Age band"], horizontal=True)
-    by = {"Behaviour segment": "segment", "Bank tier": "bank_segment", "Age band": "age_band"}[group_label]
-    s = summarize(df, by).sort_values("profit", ascending=False)
-
-    section("Group comparison", "One row per group. Sort by any column to see which groups earn the most per ruble.")
-    table = s.rename(columns={by: "Group", "clients": "Clients", "offers": "Offers", "avg_rate": "Avg rate, %",
-                              "cost": "Cost, ₽", "profit": "Profit, ₽", "uplift": "Extra spend, ₽", "roi": "Profit per ₽"})
-    st.dataframe(table, hide_index=True, column_config={
-        "Avg rate, %": st.column_config.NumberColumn(format="%.1f"),
-        "Cost, ₽": st.column_config.NumberColumn(format="%,.0f"),
-        "Profit, ₽": st.column_config.NumberColumn(format="%,.0f"),
-        "Extra spend, ₽": st.column_config.NumberColumn(format="%,.0f"),
-        "Profit per ₽": st.column_config.NumberColumn(format="%.2f"),
-    })
-
-    m1, m2 = st.columns(2)
-    with m1:
-        metric = st.selectbox("Compare groups by", ["Profit, ₽", "Cost, ₽", "Profit per ₽", "Avg rate, %", "Offers", "Clients"])
-        fig = px.bar(table.sort_values(metric), x=metric, y="Group", orientation="h", color_discrete_sequence=[BLUE])
-        show(style(fig, 320, legend=False))
-    with m2:
-        heat_metric = st.selectbox("Heatmap shows", ["Share of the group's offers", "Average rate, %"])
-        if heat_metric.startswith("Share"):
-            pv = df.pivot_table(index=by, columns="category_name", values="user_id", aggfunc="size", fill_value=0)
-            pv = pv.div(pv.sum(axis=1), axis=0) * 100
-            fmt = ".0f"
+with overview:
+    metric_row([
+        (tr("Customers in history"), f'{observed["population"]["customers"]:,}'),
+        (tr("Source transactions"), f'{observed["population"]["transaction_count"]:,}'),
+        (tr("Forecast difference · scenario"), rub(summary["incremental_spend_rub"])),
+        (tr("Forecast cashback payout"), rub(summary["predicted_payout_rub"])),
+    ])
+    left, right = st.columns([1.4, 1])
+    with left, st.container(border=True):
+        st.subheader(tr("The spending history behind the plan"))
+        st.caption(tr("Observed error-free positive purchases, across all categories. Historical change alone does not measure cashback effect."))
+        history = pd.DataFrame(data["monthly"])
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=history["month"], y=history["successful_purchase_rub"], mode="lines+markers",
+                                 name=tr("Observed purchases"), line=dict(color=PRIMARY, width=3), fill="tozeroy",
+                                 fillcolor="rgba(130,140,160,.09)"))
+        fig.add_shape(type="line", x0="2025-01-01", x1="2025-01-01", y0=0, y1=1, yref="paper", line=dict(dash="dot", color=MUTED))
+        fig.update_yaxes(title_text=tr("Monthly purchases, ₽"))
+        chart(fig)
+        st.caption(tr("2024: organic history · Jan–Sep 2025: randomized campaigns · Oct–Dec 2025: no observed outcomes."))
+    with right, st.container(border=True):
+        st.subheader(tr("Where the scenario budget goes"))
+        st.caption(tr("Nominal allocation by customer group, counted once over the quarter."))
+        plan = pd.DataFrame(data["offers"])
+        if plan.empty:
+            st.info(tr("No offers are selected within this budget. The source history and model remain available."))
         else:
-            pv = df.pivot_table(index=by, columns="category_name", values="rate_pct", aggfunc="mean")
-            fmt = ".1f"
-        fig = px.imshow(pv, text_auto=fmt, aspect="auto", color_continuous_scale=HEAT)
-        fig.update_layout(coloraxis_showscale=False)
-        show(style(fig, 320, legend=False))
+            allocation = plan.groupby("segment", as_index=False)["nominal_cost_rub"].sum().sort_values("nominal_cost_rub")
+            full_names = [tr(value) for value in allocation["segment"]]
+            short_names = [name if len(name) <= 24 else name[:22].rstrip() + "…" for name in full_names]
+            fig = go.Figure(go.Bar(x=allocation["nominal_cost_rub"], y=short_names, orientation="h",
+                                   marker_color=PRIMARY, customdata=full_names,
+                                   hovertemplate="<b>%{customdata}</b><br>%{x:,.0f} ₽<extra></extra>"))
+            fig.update_layout(showlegend=False)
+            fig.update_xaxes(title_text=tr("Nominal cost, ₽"), automargin=True)
+            fig.update_yaxes(automargin=True)
+            chart(fig, 350, key="overview_budget_by_segment")
+    st.subheader(tr("Three different economic quantities"))
+    metric_row([
+        (tr("Nominal budget consumption"), rub(summary["nominal_cost_rub"])),
+        (tr("Forecast payout"), rub(summary["predicted_payout_rub"])),
+        (tr("Conditional profit proxy"), rub(summary.get("profit_proxy_rub"))),
+    ])
+    st.caption(tr("Nominal cost uses the official organic baseline; payout uses model-predicted purchases. Forecast differences are not established causal effects. The displayed margin-minus-payout proxy assumes no partner funding and is not observed incremental profit."))
 
-    section("Put two groups side by side", "Pick any two groups to see how their category mix differs.")
-    groups = list(s[by])
-    a_col, b_col = st.columns(2)
-    ga = a_col.selectbox("Group A", groups, index=0)
-    gb = b_col.selectbox("Group B", groups, index=min(1, len(groups) - 1))
-    mix = df[df[by].isin([ga, gb])].groupby([by, "category_name"]).size().reset_index(name="n")
-    mix["share"] = mix["n"] / mix.groupby(by)["n"].transform("sum") * 100
-    fig = px.bar(mix, x="category_name", y="share", color=by, barmode="group",
-                 color_discrete_sequence=[BLUE, ACCENT], labels={"share": "Share of offers, %"})
-    show(style(fig, 320))
+@st.fragment
+def render_customer_scoring() -> None:
+    st.markdown('<div id="customer-scoring"></div>', unsafe_allow_html=True)
+    st.subheader(tr("Cashback prediction for a source customer"))
+    st.caption(tr("Select a row to inspect the customer, then run a prediction for their cashback categories and rates."))
+    if st.session_state.get("customer_cohort_model") != data["model"]["model_version"]:
+        st.session_state["customer_cohort_model"] = data["model"]["model_version"]
+        st.session_state["customer_cohort"] = "test"
+        for key in ["customer_selected_id", "customer_groups", "customer_page", "customer_prediction"]:
+            st.session_state.pop(key, None)
+    cohort_mode = st.radio(tr("Customer cohort"), ["test", "all"], horizontal=True,
+                           format_func=lambda value: tr("All source customers") if value == "all" else tr("Held-out test period"),
+                           key="customer_cohort")
+    require_unseen = False
+    selected_split = "test" if cohort_mode == "test" else None
+    try:
+        customer_rows = client.customers(split=selected_split)
+    except Exception as exc:
+        st.error(tr(f"The customer cohort could not be loaded. {exc}"))
+        customer_rows = []
+    cohort = pd.DataFrame(customer_rows)
+    if selected_split == "test" and not cohort.empty:
+        st.caption(tr("Original test split: August–September 2025; 67,540 observations excluded from fitting and early stopping."))
+    if cohort.empty:
+        st.info(tr("No source customers are outside the loaded model’s training set.") if require_unseen else tr("No source customers are available."))
+    else:
+        search_col, group_col = st.columns([2, 1])
+        search = search_col.text_input(tr("Find a customer"), placeholder=tr("Customer ID, name or city"), key="customer_search")
+        group_field = "segment_name" if "segment_name" in cohort and cohort["segment_name"].notna().any() else "bank_segment"
+        group_options = sorted(cohort[group_field].dropna().unique())
+        cohort_groups = group_col.multiselect(tr("Customer groups"), group_options, default=group_options, key="customer_groups", format_func=tr)
+        table = cohort[cohort[group_field].isin(cohort_groups)].copy()
+        if search:
+            raw_searchable = table[[c for c in ["user_id", "name", "home_city", "bank_segment", "segment_name"] if c in table]].astype(str)
+            searchable = raw_searchable.map(tr)
+            mask = searchable.apply(lambda col: col.str.contains(search, case=False, regex=False)).any(axis=1) | raw_searchable.apply(lambda col: col.str.contains(search, case=False, regex=False)).any(axis=1)
+            table = table[mask]
+        if table.empty:
+            st.info(tr("No customers match these filters."))
+        else:
+            table = table.reset_index(drop=True)
+            display_columns = {"user_id": tr("Customer ID"), "name": tr("Customer"), "bank_segment": tr("Group"), "home_city": tr("City"),
+                               "age": tr("Approx. age"), "organic_mean_total_spend_rub": tr("Organic spend / month, ₽"),
+                               "organic_active_months": tr("Active months"), "membership_status": tr("Training membership")}
+            ids = [int(value) for value in table["user_id"]]
+            if st.session_state.get("customer_selected_id") not in ids:
+                st.session_state["customer_selected_id"] = ids[0]
+            names_by_id = dict(zip(table["user_id"], table["name"]))
+            linked_customer = st.query_params.get("customer")
+            if linked_customer is not None:
+                try:
+                    requested_id = int(linked_customer)
+                    if requested_id in ids:
+                        st.session_state["customer_selected_id"] = requested_id
+                except (TypeError, ValueError):
+                    pass
+                del st.query_params["customer"]
+            selected_customer = st.selectbox(tr("Select customer"), ids, key="customer_selected_id",
+                                            format_func=lambda customer_id: f"{customer_id} · {tr(names_by_id[customer_id])}")
+            show_customer_table(table, int(selected_customer), data_split=selected_split)
+            uid = int(selected_customer)
+            st.caption(tr(f"Selected customer: {uid}. Use the list or the Select button in a row to change the customer."))
+            try:
+                detail = client.customer(uid)
+            except Exception as exc:
+                st.error(tr(f"Customer details could not be loaded. {exc}"))
+                detail = None
+            if detail:
+                person = detail["customer"]
+                left, right = st.columns([1.35, 1])
+                with left, st.container(border=True):
+                    st.subheader(tr(person.get("name", f"Customer {uid}")))
+                    st.caption(f'{person.get("home_city") or tr("City unavailable")} · {tr("Bank tier")}: {tr(person.get("bank_segment", ""))} · {tr("Approx. age")}: {person.get("age") if person.get("age") is not None else "—"}')
+                    if person.get("segment_name"):
+                        st.caption(f'{tr("Model segment")}: {person["segment_name"]}')
+                    metric_row([
+                        (tr("Organic spend / month"), rub(person.get("organic_mean_total_spend_rub"))),
+                        (tr("Active organic months"), str(person.get("organic_active_months", "—"))),
+                    ])
+                    st.write(tr(f'**Annual income snapshot:** {rub(person.get("income_rub_year"))}'))
+                    st.caption(tr("Demographics and income are descriptive profile snapshots. Spending features are used for the prediction contract."))
+                    if person.get("organic_cold_start"):
+                        st.info(tr("Cold start: no organic purchasing history. A no-offer result may be appropriate when evidence is limited."))
+                    st.caption(tr(detail["membership"]["reason"]))
+                with right, st.container(border=True):
+                    st.subheader(tr("Prediction setup"))
+                    max_categories = st.select_slider(tr("Maximum cashback categories"), options=[1, 2, 3], value=3, key="customer_max_categories")
+                    slider_colors("customer_max_categories", (max_categories - 1) / 2)
+                    st.write(tr("**Offer period:** October–December 2025"))
+                    st.write(tr("**Baseline:** zero cashback"))
+                    st.caption(tr("The selected categories and rates remain fixed across all three months. Scoring one customer is an individual preview; the segment plan uses identical terms within each group."))
+                    run_prediction = st.button(tr("Predict cashback"), type="primary", key="predict_customer", width="stretch")
+                result_key = (uid, max_categories, budget_pct, require_unseen, data["model"]["model_version"])
+                if run_prediction:
+                    try:
+                        with st.spinner(tr("Calculating customer recommendations…")):
+                            result = client.predict(uid, max_categories=max_categories, budget_pct=budget_pct, require_unseen=require_unseen)
+                        st.session_state["customer_prediction"] = {"key": result_key, "result": result}
+                    except Exception as exc:
+                        st.session_state.pop("customer_prediction", None)
+                        st.error(tr(f"Prediction failed. {exc}"))
+                stored = st.session_state.get("customer_prediction")
+                if not stored or stored["key"] != result_key:
+                    st.info(tr("Run a prediction to see this customer’s recommended cashback categories, expected spending and cost details."))
+                else:
+                    result = stored["result"]
+                    st.divider()
+                    st.subheader(tr("Recommended cashback"))
+                    version_caption = f' · {result["model_version"]}' if settings.show_technical_details else ""
+                    st.caption(f'{tr("Model prediction")}{version_caption} · {tr("Quarter totals")}')
+                    offer_rows = result["offers"]
+                    if not offer_rows:
+                        st.info(tr("No positive cashback offer is selected under this scenario. The zero-cashback option remains available."))
+                    else:
+                        for col, row in zip(st.columns(len(offer_rows)), offer_rows):
+                            with col:
+                                st.markdown(f'<div class="recommendation"><div class="rate">{row["rate_pct"]:g}%</div>'
+                                            f'<div class="name">{escape(row["category_name"])}</div>'
+                                            f'<div class="reason">{escape(row["reason"])}</div></div>', unsafe_allow_html=True)
+                        st.write(tr(""))
+                    totals = result["summary"]
+                    metric_row([
+                        (tr("Forecast difference · quarter"), rub(totals["incremental_spend_rub"])),
+                        (tr("Nominal cost · quarter"), rub(totals["nominal_cost_rub"])),
+                        (tr("Forecast payout · quarter"), rub(totals["predicted_payout_rub"])),
+                    ])
+                    a, b = st.columns(2)
+                    with a, st.container(border=True):
+                        st.subheader(tr("With cashback vs zero cashback"))
+                        forecast = pd.DataFrame(result["monthly"])
+                        if not forecast.empty:
+                            fig = go.Figure([
+                                go.Bar(name=tr("Zero cashback"), x=forecast["month"], y=forecast["baseline_spend_rub"], marker_color=MUTED),
+                                go.Bar(name=tr("Selected cashback"), x=forecast["month"], y=forecast["predicted_spend_rub"], marker_color=PRIMARY),
+                            ])
+                            fig.update_layout(barmode="group")
+                            fig.update_yaxes(title_text=tr("Predicted purchases, ₽"))
+                            chart(fig, 310)
+                    with b, st.container(border=True):
+                        st.subheader(tr("The rate response behind the choice"))
+                        curves = pd.DataFrame(result["curves"])
+                        if not curves.empty:
+                            selected_cats = [r["category_id"] for r in offer_rows]
+                            if selected_cats:
+                                curves = curves[curves["category_id"].isin(selected_cats)]
+                            else:
+                                curves = curves[curves["category_id"].isin(curves["category_id"].unique()[:3])]
+                            fig = px.line(curves, x="rate_pct", y="predicted_monthly_rub", color="category_name", markers=True,
+                                          color_discrete_sequence=COLORS, labels={"rate_pct": tr("Cashback rate, %"), "predicted_monthly_rub": tr("Predicted monthly spend, ₽")})
+                            chart(fig, 310)
+                    st.subheader(tr("Compare available cashback rates"))
+                    alternatives = pd.DataFrame(result["rate_options"])
+                    if not alternatives.empty:
+                        available_categories = alternatives["category_id"].drop_duplicates().tolist()
+                        preferred = offer_rows[0]["category_id"] if offer_rows else available_categories[0]
+                        if st.session_state.get("rate_comparison_customer") != uid:
+                            st.session_state["rate_comparison_customer"] = uid
+                            st.session_state["rate_comparison_category"] = preferred
+                        comparison_category = st.selectbox(tr("Cashback category"), available_categories,
+                            key="rate_comparison_category", format_func=lambda cid: tr(next(c["category_name"] for c in result["rate_options"] if c["category_id"] == cid)))
+                        comparison = alternatives.loc[alternatives.category_id.eq(comparison_category) & alternatives.rate_pct.gt(0)].copy()
+                        comparison["selected"] = comparison["selected"].map(lambda value: tr("Recommended") if value else "—")
+                        comparison["within_preview_allowance"] = comparison["within_preview_allowance"].map(lambda value: tr("Yes") if value else tr("No"))
+                        comparison = comparison[["rate_pct", "predicted_monthly_rub", "incremental_spend_rub", "nominal_cost_rub", "predicted_payout_rub", "profit_proxy_rub", "selected", "within_preview_allowance"]]
+                        show_table(readable_table(comparison, {
+                            "rate_pct": tr("Cashback, %"), "predicted_monthly_rub": tr("Predicted / month, ₽"),
+                            "incremental_spend_rub": tr("Forecast difference / quarter, ₽"),
+                            "nominal_cost_rub": tr("Nominal cost / quarter, ₽"), "predicted_payout_rub": tr("Payout / quarter, ₽"),
+                            "profit_proxy_rub": tr("Conditional profit / quarter, ₽"), "selected": tr("Selection"),
+                            "within_preview_allowance": tr("Within individual allowance")}), hide_index=True)
+                        st.caption(tr("All allowed rates are scored by the original model. The recommended rate maximizes the colleague's optimizer objective; higher spending alone does not imply higher profit."))
+                    if offer_rows:
+                        st.subheader(tr("Recommendation details"))
+                        prediction_table = pd.DataFrame(offer_rows)
+                        show_table(display_frame(readable_table(prediction_table, {
+                            "category_name": tr("Category"), "rate_pct": tr("Cashback, %"), "baseline_monthly_rub": tr("Baseline / month, ₽"),
+                            "predicted_monthly_rub": tr("Predicted / month, ₽"), "incremental_spend_rub": tr("Forecast difference / quarter, ₽"),
+                            "nominal_cost_rub": tr("Nominal cost / quarter, ₽"), "predicted_payout_rub": tr("Payout / quarter, ₽"),
+                            "profit_proxy_rub": tr("Conditional profit / quarter, ₽")}), LANG), hide_index=True, width="stretch")
+                        st.download_button(tr("Download customer prediction CSV"), csv_bytes(prediction_table, result["source"]),
+                                           file_name=f'{result["source"]}_customer_{uid}_cashback.csv', mime="text/csv", key="download_prediction")
+                    if settings.show_technical_details:
+                        with st.expander(tr("Prediction assumptions and model inputs")):
+                            for assumption in result["assumptions"]:
+                                st.write(tr(f"• {assumption}"))
+                            st.caption(tr("Available customer organic summaries. The live service loads the full declared candidate-feature schema from prepared inference data."))
+                            st.json(detail["features"])
+                if settings.show_customer_history:
+                    with st.expander(tr("Customer history preview")):
+                        st.caption(tr("Observed purchasing history from the source data."))
+                        render_customer_history(detail["history"], uid)
 
-# ----------------------------------------------------------------------------- categories and rates
-with tab_cat:
-    l, r = st.columns(2)
-    with l:
-        section("Rate mix per category", "How often each cashback rate was chosen. Darker means a higher rate.")
-        rm = df.groupby(["category_name", "rate_pct"]).size().reset_index(name="n")
-        rm["share"] = rm["n"] / rm.groupby("category_name")["n"].transform("sum") * 100
-        rm["rate_pct"] = rm["rate_pct"].astype(str) + "%"
-        order = [f"{x}%" for x in sorted(offers_all["rate_pct"].unique())]
-        fig = px.bar(rm, y="category_name", x="share", color="rate_pct", orientation="h",
-                     category_orders={"rate_pct": order}, color_discrete_sequence=RATE_SCALE,
-                     labels={"share": "Share of offers, %", "category_name": ""})
-        show(style(fig, 420))
-    with r:
-        section("Budget by category", "Reward cost split by month. Use the filters at the top to focus on one category.")
-        bc = df.groupby(["category_name", "month"], as_index=False)["cost_rub"].sum()
-        bc["month"] = bc["month"].map(MONTH_LABEL)
-        fig = px.bar(bc, y="category_name", x="cost_rub", color="month", orientation="h",
-                     color_discrete_map={MONTH_LABEL[k]: v for k, v in MONTH_COLORS.items()},
-                     labels={"cost_rub": "Cost, ₽", "category_name": ""})
-        fig.update_yaxes(categoryorder="total ascending")
-        show(style(fig, 420))
 
-    section("Does a higher rate buy more spend?", "Each dot is a category and rate. Higher means more extra spend per client; further right means a higher cost.")
-    sc = df.groupby(["category_name", "rate_pct"], as_index=False).agg(
-        uplift=("expected_uplift_rub", "mean"), cost=("cost_rub", "mean"), offers=("user_id", "size"))
-    fig = px.scatter(sc, x="cost", y="uplift", size="offers", color="category_name",
-                     labels={"cost": "Average cost per offer, ₽", "uplift": "Average extra spend, ₽"},
-                     color_discrete_sequence=GROUP_COLORS)
-    show(style(fig, 380))
+with scoring:
+    render_customer_scoring()
 
-# ----------------------------------------------------------------------------- client view
-with tab_client:
-    uid = st.selectbox("Client", sorted(df["user_id"].unique()))
-    c_offers = df[df["user_id"] == uid].sort_values(["month", "category_name"])
-    prof = data["users"][data["users"]["user_id"] == uid].iloc[0]
-    st.markdown(
-        f'<p class="hint">Client {uid}: {prof["home_city"]}, age {prof["age"]}, {prof["bank_segment"]} tier, '
-        f'segment "{prof["segment"]}", income about {rub(prof["income_rub_year"])} a year.</p>', unsafe_allow_html=True)
+with planner:
+    st.subheader(tr("One consistent plan for every customer group"))
+    st.caption(tr("Groups come from the loaded segmentation artifacts. All customers in a group receive the same selected categories and rates for the quarter."))
+    plan = pd.DataFrame(data["offers"])
+    group_names = [row["name"] for row in data["segments"]]
+    category_names = sorted({row["category_name"] for row in data["offers"]})
+    a, b = st.columns(2)
+    selected_groups = a.multiselect(tr("Plan groups"), group_names, default=group_names, key="plan_groups", format_func=tr)
+    selected_categories = b.multiselect(tr("Plan categories"), category_names, default=category_names, key="plan_categories", format_func=tr)
+    if plan.empty:
+        st.info(tr("This scenario selects no offers. The full nominal budget remains available."))
+    else:
+        selected_plan = plan[plan["segment"].isin(selected_groups) & plan["category_name"].isin(selected_categories)].copy()
+        if selected_plan.empty:
+            st.info(tr("No plan rows match this selection."))
+        else:
+            compact = selected_plan.groupby(["segment", "customers", "category_name", "rate_pct"], as_index=False)[
+                ["nominal_cost_rub", "incremental_spend_rub", "predicted_payout_rub", "profit_proxy_rub"]].sum(min_count=1)
+            show_table(display_frame(readable_table(compact, {
+                "segment": tr("Group"), "customers": tr("Customers"), "category_name": tr("Category"), "rate_pct": tr("Cashback, %"),
+                "nominal_cost_rub": tr("Nominal cost / quarter, ₽"), "incremental_spend_rub": tr("Forecast difference / quarter, ₽"),
+                "predicted_payout_rub": tr("Payout / quarter, ₽"), "profit_proxy_rub": tr("Conditional profit / quarter, ₽")}), LANG),
+                hide_index=True, width="stretch")
+            a, b = st.columns(2)
+            with a, st.container(border=True):
+                st.subheader(tr("Allocation by group"))
+                grouped = compact.groupby("segment", as_index=False)["nominal_cost_rub"].sum()
+                chart(px.bar(grouped, y="segment", x="nominal_cost_rub", orientation="h", color="segment", color_discrete_sequence=COLORS,
+                             labels={"nominal_cost_rub": tr("Nominal cost, ₽")}), 310)
+            with b, st.container(border=True):
+                st.subheader(tr("Forecast difference and payout"))
+                g = compact.groupby("segment", as_index=False)[["incremental_spend_rub", "predicted_payout_rub"]].sum()
+                fig = go.Figure([
+                    go.Bar(name=tr("Forecast difference"), x=g["segment"], y=g["incremental_spend_rub"], marker_color=PRIMARY),
+                    go.Bar(name=tr("Cashback payout"), x=g["segment"], y=g["predicted_payout_rub"], marker_color=ACCENT),
+                ])
+                fig.update_layout(barmode="group")
+                chart(fig, 310)
+            st.download_button(tr("Download scenario plan CSV"), csv_bytes(selected_plan, meta["mode"]),
+                               file_name=f'{meta["mode"]}_cashback_scenario_q4_2025.csv', mime="text/csv", key="download_plan")
+            st.caption(tr("Export contains group-level planning estimates. It is not a validated customer submission file."))
 
-    section("Spending before the plan", "Monthly spend in this client's top categories, Jan to Sep 2025.")
-    h = data["history"][data["history"]["user_id"] == uid]
-    fig = px.line(h, x="month", y="spend_rub", color="category_name", markers=True,
-                  color_discrete_sequence=[BLUE, ACCENT, MUTED], labels={"spend_rub": "Spend, ₽"})
-    show(style(fig, 300))
+with categories_tab:
+    st.subheader(tr("Category economics and offer limits"))
+    st.caption(tr("The actual category catalog controls eligibility and feasible rates. Demand measures preference; it does not establish incremental response."))
+    category_frame = pd.DataFrame(data["categories"])
+    eligible_only = st.toggle(tr("Show eligible categories only"), value=True, key="eligible_only")
+    selected_catalog = category_frame[category_frame["eligible"]] if eligible_only else category_frame
+    show_table(display_frame(readable_table(selected_catalog, {
+        "name": tr("Category"), "eligible": tr("Eligible"), "margin": tr("Revenue margin"), "max_rate_pct": tr("Maximum cashback, %"),
+        "allowed_rates_pct": tr("Allowed rates, %"), "organic_monthly_spend_rub": tr("Organic spend / month, ₽"),
+        "transaction_count": tr("Historical transactions")}), LANG), hide_index=True, width="stretch",
+        column_config={tr("Revenue margin"): st.column_config.NumberColumn(format="%.3f"),
+                       tr("Organic spend / month, ₽"): st.column_config.NumberColumn(format="%,.0f")})
+    a, b = st.columns(2)
+    with a, st.container(border=True):
+        st.subheader(tr("Largest organic categories"))
+        biggest = selected_catalog.nlargest(10, "organic_monthly_spend_rub").sort_values("organic_monthly_spend_rub")
+        chart(px.bar(biggest, x="organic_monthly_spend_rub", y="name", orientation="h", color_discrete_sequence=[PRIMARY],
+                     labels={"organic_monthly_spend_rub": tr("Organic monthly purchases, ₽"), "name": ""}), 420)
+    with b, st.container(border=True):
+        st.subheader(tr("Margin and feasible cashback"))
+        fig = px.scatter(selected_catalog, x="max_rate_pct", y="margin", size="organic_monthly_spend_rub", hover_name="name",
+                         color="eligible", color_discrete_map={True: PRIMARY, False: MUTED},
+                         labels={"max_rate_pct": tr("Maximum rate, %"), "margin": tr("Category revenue margin")})
+        fig.update_yaxes(tickformat=".0%")
+        chart(fig, 420)
+    st.caption(tr("No partner contribution is supplied in the category catalog. Forecast payout and conditional profit remain separate from nominal budget allocation."))
 
-    section("Offers chosen", "")
-    t = c_offers.assign(month=c_offers["month"].map(MONTH_LABEL))[
-        ["month", "category_name", "rate_pct", "expected_uplift_rub", "cost_rub", "expected_profit_rub"]]
-    t.columns = ["Month", "Category", "Rate, %", "Extra spend, ₽", "Cost, ₽", "Profit, ₽"]
-    st.dataframe(t, hide_index=True, column_config={
-        c: st.column_config.NumberColumn(format="%,.0f") for c in ["Extra spend, ₽", "Cost, ₽", "Profit, ₽"]})
-
-    section("Why these offers")
-    for _, row in c_offers.iterrows():
-        st.markdown(f'<div class="reason"><b>{MONTH_LABEL[row["month"]]}, {row["category_name"]} at {row["rate_pct"]}%.</b> '
-                    f'{row["reason"]}</div>', unsafe_allow_html=True)
-
-# ----------------------------------------------------------------------------- model check
-with tab_model:
-    section("Methods compared on Jul to Sep 2025", "Each method was trained on data before July and scored on the months it did not see. "
-            "All methods respect the same budget rules.")
-    v = data["validation"]
-    st.dataframe(
-        v.rename(columns={"method": "Method", "simulated_profit_rub": "Simulated profit, ₽", "budget_used_pct": "Budget used, %",
-                          "roi": "Profit per ₽", "notes": "Notes"}),
-        hide_index=True, column_config={
-            "Simulated profit, ₽": st.column_config.NumberColumn(format="%,.0f"),
-            "Budget used, %": st.column_config.NumberColumn(format="%.0f"),
-            "Profit per ₽": st.column_config.NumberColumn(format="%.2f"),
-        })
-    l, r = st.columns(2)
-    with l:
-        section("Simulated profit by method")
-        fig = px.bar(v, x="simulated_profit_rub", y="method", orientation="h", color_discrete_sequence=[BLUE],
-                     labels={"simulated_profit_rub": "Simulated profit, ₽", "method": ""})
-        show(style(fig, 320, legend=False))
-    with r:
-        section("Qini curve", "The further a curve sits above the grey diagonal, the better the method finds clients who respond.")
-        q = data["qini"].melt("share_targeted", var_name="Method", value_name="gain")
-        fig = px.line(q, x="share_targeted", y="gain", color="Method",
-                      color_discrete_map={"Uplift model": BLUE, "Segment average": ACCENT, "Random": MUTED},
-                      labels={"share_targeted": "Share of clients targeted", "gain": "Share of total uplift captured"})
-        show(style(fig, 320))
+if model_tab is not None:
+    with model_tab:
+        model = data["model"]
+        preparation = observed.get("model_preparation", {})
+        st.subheader(tr("Loaded model"))
+        readiness = tr("Connected model")
+        metric_row([
+            (tr("Scoring model"), readiness),
+            (tr("Prepared model inputs"), str(len(model.get("feature_columns", [])))),
+            (tr("Preparation checks passed"), f'{preparation.get("validations_passed", 0)} / {preparation.get("validation_count", 0)}'),
+        ])
+        st.write(f'**{tr("Model architecture")}:** {model["architecture"]}')
+        st.caption(f'{tr("Model version")}: {model["model_version"]}')
+        st.caption(tr("Predictions use the configured trained model and its declared input schema. Preparation checks and model evaluation are shown separately."))
+        for note in model.get("notes", []):
+            st.write(tr(f"• {note}"))
+        if not model.get("metrics"):
+            st.info(tr("The loaded artifacts contain no evaluation metrics. No accuracy or profit score is inferred."))
+        else:
+            show_table(readable_table(pd.DataFrame(model["metrics"]), {"name":tr("Metric"), "value":tr("Value"), "dataset":tr("Evaluation data"), "notes":tr("Notes")}), hide_index=True)
+        st.subheader(tr("A chronological data contract"))
+        period_rows = []
+        for period, values in preparation.get("periods", model.get("periods", {})).items():
+            period_rows.append({tr("Purpose"): tr(period.title()), tr("Months"): (" — " if LANG == "ru" else " to ").join(values["calendar"]), tr("Month indices"): ", ".join(map(str, values["months"]))})
+        show_table(display_frame(pd.DataFrame(period_rows), LANG), hide_index=True, width="stretch")
+        st.caption(tr("History is frozen at September 2025. Held-out months do not imply held-out customers. Training membership is reconstructed from the supplied notebook and hash-verified training rows."))
+        dataset_rows = [{tr("Dataset"): name, tr("Rows"): item["rows"], tr("Columns"): item["columns"]} for name, item in preparation.get("datasets", {}).items()]
+        if dataset_rows:
+            show_table(display_frame(pd.DataFrame(dataset_rows), LANG), hide_index=True, width="stretch")
+        a, b = st.columns(2)
+        with a, st.container(border=True):
+            st.subheader(tr("What the model predicts"))
+            st.write(tr(preparation.get("target_definition", tr("Error-free positive monthly category purchases, in rubles."))))
+            st.caption(tr("Primary target: " + preparation.get("primary_target_column", "target_spend_rub")))
+            st.caption(tr("Expected spending under cashback is contrasted with zero cashback. Individual causal uplift is not observed."))
+        with b, st.container(border=True):
+            st.subheader(tr("Source data quality"))
+            population = observed["population"]
+            st.write(tr(f'{population["failed_transaction_count"]:,} transactions have error flags.'))
+            st.write(tr(f'{population["organic_cold_start_customers"]:,} customers have no organic positive purchase history.'))
+            st.write(tr(f'{population["cold_start_customers"]:,} customer has no transaction history at all.'))
+            st.caption(tr("The official nominal baseline retains all positive purchases, as required by the supplied validator. Modeling purchases exclude flagged transactions."))
+        with st.expander(tr("Known limitations and preparation checks")):
+            for limitation in data["quality"]["limitations"]:
+                st.write(tr(f"• {limitation}"))
+            findings = data["quality"].get("findings", [])
+            if findings:
+                show_table(display_frame(pd.DataFrame(findings), LANG), hide_index=True, width="stretch")
+            validation_rows = preparation.get("validation_results", [])
+            if validation_rows:
+                show_table(display_frame(pd.DataFrame(validation_rows), LANG), hide_index=True, width="stretch")
+        if settings.show_technical_details:
+            with st.expander(tr("Model input schema and source provenance")):
+                st.write(tr(preparation.get("feature_columns", model.get("feature_columns", []))))
+                st.json(observed.get("provenance", {}))
+                st.json(model.get("provenance", {}))
+                st.caption(tr(f'API schema {meta["schema_version"]} · scoring version {meta["model_version"]}'))

@@ -1,0 +1,29 @@
+# Настройки интерфейса / Dashboard display settings.
+# false: режим презентации — без выбора темы и технических подробностей.
+# false: presentation view — hides theme selection and technical details.
+dev_mode = false
+default_language = "ru" # ru | en
+default_theme = "T-Bank" # T-Bank | Swiss red | Green | Indigo
+color_mode = "light" # light | dark — independent of the brand palette
+max_width_px = 1680
+horizontal_padding_rem = 2.0
+show_language_switcher = true
+# Native tables avoid browser-loaded grid modules; enable the interactive grid if needed.
+show_interactive_tables = false
+
+# Сценарий при запуске / Initial scenario.
+scenario_budget_pct = 100.0
+
+# Необязательно: измените заголовки и описания для своей презентации.
+# Optional: customize presentation titles and subtitles.
+title_ru = "План кэшбэка на октябрь–декабрь 2025"
+title_en = "Cashback plan for Oct to Dec 2025"
+subtitle_ru = "Изучайте группы клиентов, рассчитывайте кэшбэк по обученной модели и оценивайте категории, ставки и экономику предложений."
+subtitle_en = "Explore customer groups, forecast cashback for source customers, and inspect the categories, rates and economics behind the plan."
+
+[presentation]
+# Используются при dev_mode = false. Прогнозы обученной модели отделены от фактической истории.
+# Applied when dev_mode = false. Trained-model forecasts remain distinct from observed history.
+show_scenario_controls = false
+show_model_tab = false
+show_customer_history = true

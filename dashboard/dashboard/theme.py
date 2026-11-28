@@ -45,15 +45,74 @@ THEMES: dict[str, dict] = {
         primary="#5B5BD6", accent="#0F9D8A", free="#F59E0B", danger="#DC2626", tint="#ECECFC",
         groups=["#5B5BD6", "#0F9D8A", "#E8590C", "#8F8FE6", "#0B7A6B", "#F59E0B"],
     ),
+    "T-Bank dark": dict(
+        bg="#12161C", surface="#1D242E", line="#475569", ink="#F3F5F7", muted="#ADB7C6",
+        primary="#F3F5F7", accent="#FFDD2D", free="#FFDD2D", danger="#FF7378", tint="#36331D",
+        groups=["#F3F5F7", "#FFDD2D", "#72ACFF", "#B49CFF", "#56D6B7", "#FF9E72"],
+        is_dark=True,
+    ),
 }
-THEME_NAMES = list(THEMES)
+BASE_THEME_NAMES = ["T-Bank", "Swiss red", "Green", "Indigo"]
+# Keep the previous name readable in saved configurations, independently of UI choices.
+THEME_NAMES = [*BASE_THEME_NAMES, "T-Bank dark"]
 
 
-def get_theme(name: str) -> dict:
-    t = dict(THEMES.get(name, THEMES[THEME_NAMES[0]]))
+def contrast_ratio(a: str, b: str) -> float:
+    """WCAG relative-luminance contrast for semantic foreground selection."""
+    def luminance(value: str) -> float:
+        channels = [channel / 255 for channel in _rgb(value)]
+        linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in channels]
+        return sum(weight * channel for weight, channel in zip((0.2126, 0.7152, 0.0722), linear))
+    lower, upper = sorted((luminance(a), luminance(b)))
+    return (upper + 0.05) / (lower + 0.05)
+
+
+def _visible_color(color: str, surface: str, minimum: float = 3) -> str:
+    if contrast_ratio(color, surface) >= minimum:
+        return color
+    target = max(("#000000", "#FFFFFF"), key=lambda candidate: contrast_ratio(candidate, surface))
+    for step in range(1, 21):
+        candidate = mix(color, target, step / 20)
+        if contrast_ratio(candidate, surface) >= minimum:
+            return candidate
+    return target
+
+
+def get_theme(name: str, color_mode: str | None = None) -> dict:
+    """Resolve a brand palette and an independent light/dark display mode.
+
+    The legacy T-Bank dark name still selects dark mode when mode is omitted.
+    An explicit mode wins, including light mode with that legacy alias.
+    """
+    base_name = "T-Bank" if name == "T-Bank dark" else name
+    if base_name not in BASE_THEME_NAMES:
+        base_name = BASE_THEME_NAMES[0]
+    mode = color_mode if color_mode is not None else ("dark" if name == "T-Bank dark" else "light")
+    if mode not in {"light", "dark"}:
+        raise ValueError("Color mode must be light or dark")
+    t = dict(THEMES[base_name])
+    t.update(brand=base_name, color_mode=mode, is_dark=mode == "dark")
+    interactive = t["accent"] if base_name == "T-Bank" else t["primary"]
+    t["interactive"] = interactive
+    t["on_interactive"] = max(("#000000", "#FFFFFF"), key=lambda foreground: contrast_ratio(foreground, interactive))
+    if t["is_dark"]:
+        t.update(bg="#12161C", surface="#1D242E", line="#475569", ink="#F3F5F7", muted="#ADB7C6")
+        t["primary"] = t["ink"] if base_name == "T-Bank" else _visible_color(t["primary"], t["surface"])
+        t["accent"] = _visible_color(t["accent"], t["surface"])
+        t["free"] = _visible_color(t["free"], t["surface"])
+        t["danger"] = "#FF7378"
+        t["tint"] = mix(interactive, t["surface"], 0.85)
+        t["groups"] = [_visible_color(color, t["surface"]) for color in t["groups"]]
     p = t["primary"]
     t["months"] = [p, mix(p, "#FFFFFF", 0.4), mix(p, "#FFFFFF", 0.7)]
-    light, dark = mix(p, "#FFFFFF", 0.8), mix(p, "#000000", 0.2)
-    t["rates"] = [mix(light, dark, i / 5) for i in range(6)]
+    low, high = mix(p, "#FFFFFF", 0.8), mix(p, "#000000", 0.2)
+    t["rates"] = [mix(low, high, i / 5) for i in range(6)]
     t["heat"] = [mix(p, "#FFFFFF", 0.92), p, t["ink"]]
+    if t["is_dark"]:
+        t["months"] = [_visible_color(color, t["surface"]) for color in
+                       (p, mix(p, t["surface"], 0.3), mix(p, t["surface"], 0.6))]
+        low, high = mix(p, t["surface"], 0.8), p
+        t["rates"] = [mix(low, high, i / 5) for i in range(6)]
+        t["heat"] = [t["surface"], mix(p, t["surface"], 0.4), p]
+    t["control_border"] = "#5F6F85" if t["is_dark"] else t["line"]
     return t

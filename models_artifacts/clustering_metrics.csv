@@ -1,0 +1,5 @@
+n_active_clusters,KMeans_Silhouette,KMeans_Calinski_Harabasz,Agglom_Silhouette,Agglom_Calinski_Harabasz
+4,0.3738,1442.68,0.5743,1405.89
+5,0.1581,1207.59,0.3291,1148.37
+6,0.1469,1022.97,0.1316,998.52
+7,0.1559,947.3,0.1299,883.6

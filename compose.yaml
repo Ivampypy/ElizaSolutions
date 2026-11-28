@@ -1,0 +1,112 @@
+name: elizasolutions
+
+x-app: &app
+  image: elizasolutions:local
+  build:
+    context: .
+    target: runtime
+  init: true
+  restart: unless-stopped
+  environment: &environment
+    DASHBOARD_PROJECT_ROOT: /app
+    OMP_NUM_THREADS: "2"
+    OPENBLAS_NUM_THREADS: "2"
+  volumes:
+    # Mount each raw file separately: transactions.csv may be an external host symlink.
+    - type: bind
+      source: ./data/raw/users.csv
+      target: /app/data/raw/users.csv
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: ./data/raw/cards.csv
+      target: /app/data/raw/cards.csv
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: ./data/raw/categories.csv
+      target: /app/data/raw/categories.csv
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: ./data/raw/offers_log.csv
+      target: /app/data/raw/offers_log.csv
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: ${TRANSACTIONS_FILE:-./data/raw/transactions.csv}
+      target: /app/data/raw/transactions.csv
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: ./data/raw/offer_rules.json
+      target: /app/data/raw/offer_rules.json
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: ./data/raw/check_submission.py
+      target: /app/data/raw/check_submission.py
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: ./data/processed
+      target: /app/data/processed
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: ./prepared_data
+      target: /app/prepared_data
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: ./models_artifacts
+      target: /app/models_artifacts
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: ./submission.csv
+      target: /app/submission.csv
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: ${DASHBOARD_CONFIG_FILE:-./dashboard/config.toml}
+      target: /app/dashboard/config.toml
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: ./dashboard/dashboard/data/observed.json
+      target: /app/dashboard/dashboard/data/observed.json
+      read_only: true
+      bind: {create_host_path: false}
+
+services:
+  api:
+    <<: *app
+    command: ["python", "/app/dashboard/dashboard/api.py", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=5).read()"]
+      interval: 10s
+      timeout: 6s
+      start_period: 120s
+      retries: 6
+
+  dashboard:
+    <<: *app
+    environment:
+      <<: *environment
+      DASHBOARD_API_URL: http://api:8000
+      DASHBOARD_CONFIG_PATH: /app/dashboard/config.toml
+      DASHBOARD_DEV_MODE: ${DASHBOARD_DEV_MODE:-false}
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${DASHBOARD_PORT:-8501}:8501"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=5).read()"]
+      interval: 10s
+      timeout: 6s
+      start_period: 30s
+      retries: 6

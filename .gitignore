@@ -4,3 +4,7 @@ reports/
 figures/
 notebooks/catboost_info/
 models_artifacts/
+# Local Docker configuration
+.env
+.env.*
+!.env.example

@@ -3,5 +3,4 @@ data/
 reports/
 figures/
 notebooks/catboost_info/
-models_artifacts/*.cbm
-models_artifacts/policy_3m_uplift_forecast.csv
+models_artifacts/

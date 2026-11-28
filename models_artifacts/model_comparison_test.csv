@@ -1,0 +1,4 @@
+Model,Test_MAE_RUB,Test_RMSE_RUB,Actual_Mean_RUB,Pred_Mean_RUB,Calibration_Ratio
+LightGBM (Tweedie),916.69,2403.85,1577.36,1523.63,0.9659
+CatBoost (RMSE),914.74,2373.84,1577.36,1500.14,0.951
+CatBoost (Two-Stage Hurdle),914.14,2340.32,1577.36,1501.97,0.9522
